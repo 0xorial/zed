@@ -109,6 +109,7 @@ pub async fn collect_compaction_result(
             | LanguageModelCompletionEvent::StartMessage { .. }
             | LanguageModelCompletionEvent::ReasoningDetails(_)
             | LanguageModelCompletionEvent::InputTransformations(_)
+            | LanguageModelCompletionEvent::CostUpdate(_)
             | LanguageModelCompletionEvent::Compaction(CompactionUpdate::Started)
             | LanguageModelCompletionEvent::Compaction(CompactionUpdate::SummaryDelta(_)) => {}
         }

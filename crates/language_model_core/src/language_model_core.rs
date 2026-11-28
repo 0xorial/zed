@@ -65,6 +65,8 @@ pub enum LanguageModelCompletionEvent {
     },
     ReasoningDetails(serde_json::Value),
     UsageUpdate(TokenUsage),
+    /// The amount the provider reports having charged for the request so far.
+    CostUpdate(RequestCost),
     Compaction(CompactionUpdate),
     /// Transformations the provider applied or flagged while processing the request.
     InputTransformations(Vec<InputTransformation>),
@@ -558,6 +560,15 @@ impl StopReason {
     pub fn is_refusal(&self) -> bool {
         matches!(self, Self::Refusal(_))
     }
+}
+
+/// What a provider reports having charged for one completion request. Only
+/// set from a figure the provider sends; never estimated from token counts.
+#[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
+pub struct RequestCost {
+    pub amount: f64,
+    /// ISO 4217 code, e.g. "USD".
+    pub currency: String,
 }
 
 #[derive(Debug, PartialEq, Clone, Copy, Serialize, Deserialize, Default)]

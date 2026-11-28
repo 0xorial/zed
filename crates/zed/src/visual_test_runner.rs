@@ -2733,6 +2733,7 @@ fn run_multi_workspace_sidebar_visual_tests(
                             detailed_summary: None,
                             initial_project_snapshot: None,
                             cumulative_token_usage: Default::default(),
+                            cumulative_cost: None,
                             request_token_usage: Default::default(),
                             model: None,
                             profile: None,

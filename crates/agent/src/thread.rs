@@ -1358,6 +1358,12 @@ pub struct Thread {
     /// `cumulative_token_usage` for the in-flight completion request. Reset at
     /// the start of each request.
     current_request_token_usage: TokenUsage,
+    /// Sum of what the provider reported charging for this thread's requests.
+    /// `None` until a provider reports a cost.
+    cumulative_cost: Option<language_model::RequestCost>,
+    /// The part of the in-flight request's cost already added to
+    /// `cumulative_cost`. Reset at the start of each request.
+    current_request_cost: f64,
     pending_compaction_telemetry: Option<CompactionTelemetry>,
     initial_project_snapshot: Shared<Task<Option<Arc<ProjectSnapshot>>>>,
     pub(crate) context_server_registry: Entity<ContextServerRegistry>,
@@ -1502,6 +1508,8 @@ impl Thread {
             context_usage: None,
             cumulative_token_usage: TokenUsage::default(),
             current_request_token_usage: TokenUsage::default(),
+            cumulative_cost: None,
+            current_request_cost: 0.0,
             pending_compaction_telemetry: None,
             initial_project_snapshot: {
                 let project_snapshot = Self::project_snapshot(project.clone(), cx);
@@ -1882,6 +1890,8 @@ impl Thread {
             context_usage,
             cumulative_token_usage: db_thread.cumulative_token_usage,
             current_request_token_usage: TokenUsage::default(),
+            cumulative_cost: db_thread.cumulative_cost.clone(),
+            current_request_cost: 0.0,
             pending_compaction_telemetry: None,
             initial_project_snapshot: Task::ready(db_thread.initial_project_snapshot).shared(),
             context_server_registry,
@@ -1996,6 +2006,7 @@ impl Thread {
             detailed_summary: self.summary.clone(),
             initial_project_snapshot: None,
             cumulative_token_usage: self.cumulative_token_usage,
+            cumulative_cost: self.cumulative_cost.clone(),
             request_token_usage: self.request_token_usage.clone(),
             model: (&self.model).into(),
             profile: Some(self.profile_id.clone()),
@@ -2616,6 +2627,50 @@ impl Thread {
         self.record_request_usage(update, cx);
     }
 
+    /// Adds a provider-reported request cost to the thread's total. A provider
+    /// may repeat the figure while a request streams, so only the increase over
+    /// what this request already contributed is added.
+    fn accumulate_cost(&mut self, update: language_model::RequestCost, cx: &mut Context<Self>) {
+        let added = (update.amount - self.current_request_cost).max(0.0);
+        self.current_request_cost = self.current_request_cost.max(update.amount);
+        match &mut self.cumulative_cost {
+            Some(total) if total.currency == update.currency => total.amount += added,
+            Some(total) => {
+                log::warn!(
+                    "thread {}: request cost of {} {} not added to the thread's cost, which is in {}",
+                    self.id,
+                    update.amount,
+                    update.currency,
+                    total.currency
+                );
+                return;
+            }
+            None => {
+                self.cumulative_cost = Some(language_model::RequestCost {
+                    amount: added,
+                    currency: update.currency,
+                })
+            }
+        }
+        cx.emit(CostUpdated);
+        cx.notify();
+    }
+
+    /// What the provider reported charging for this thread so far.
+    pub fn cumulative_cost(&self) -> Option<&language_model::RequestCost> {
+        self.cumulative_cost.as_ref()
+    }
+
+    pub fn session_cost(&self) -> Option<acp_thread::SessionCost> {
+        self.cumulative_cost
+            .as_ref()
+            .map(|cost| acp_thread::SessionCost {
+                amount: cost.amount,
+                currency: cost.currency.clone().into(),
+                meta: None,
+            })
+    }
+
     /// Records that the last request overflowed the model's context window so
     /// the token usage indicator reports `Exceeded` instead of the stale usage
     /// from the last successful request. Providers don't report usage for
@@ -2895,6 +2950,7 @@ impl Thread {
             self.advance_prompt_id();
             let request = self.build_compaction_request(request_end_ix, &model, cx);
             self.current_request_token_usage = TokenUsage::default();
+            self.current_request_cost = 0.0;
             (model.clone(), request)
         });
 
@@ -3214,6 +3270,7 @@ impl Thread {
                 this.refresh_turn_tools(cx);
                 let request = this.build_completion_request(intent, cx)?;
                 this.current_request_token_usage = TokenUsage::default();
+                this.current_request_cost = 0.0;
                 anyhow::Ok((model, provider, request))
             })??;
 
@@ -3540,6 +3597,7 @@ impl Thread {
             let model = this.compaction_model(cx)?;
             let request = this.build_compaction_request(insertion_ix, &model, cx);
             this.current_request_token_usage = TokenUsage::default();
+            this.current_request_cost = 0.0;
             // Preserve telemetry across retries so the retry count keeps
             // accumulating rather than resetting on each attempt.
             if this.pending_compaction_telemetry.is_none() {
@@ -3626,6 +3684,11 @@ impl Thread {
                     LanguageModelCompletionEvent::UsageUpdate(usage) => {
                         this.update(cx, |this, _cx| {
                             this.accumulate_token_usage(usage);
+                        })?;
+                    }
+                    LanguageModelCompletionEvent::CostUpdate(cost) => {
+                        this.update(cx, |this, cx| {
+                            this.accumulate_cost(cost, cx);
                         })?;
                     }
                     LanguageModelCompletionEvent::Stop(_)
@@ -3894,6 +3957,7 @@ impl Thread {
             }
             Stop(StopReason::MaxTokens) => return Err(CompletionError::MaxTokens.into()),
             Stop(StopReason::ToolUse | StopReason::EndTurn) => {}
+            CostUpdate(cost) => self.accumulate_cost(cost, cx),
             Started | Queued { .. } | Compaction(_) | InputTransformations(_) => {}
         }
 
@@ -5514,6 +5578,11 @@ pub async fn stream_thread_title(
 pub struct TokenUsageUpdated(pub Option<acp_thread::TokenUsage>);
 
 impl EventEmitter<TokenUsageUpdated> for Thread {}
+
+/// The thread's provider-reported cost changed; read it with `session_cost`.
+pub struct CostUpdated;
+
+impl EventEmitter<CostUpdated> for Thread {}
 
 pub(crate) struct CancellationRequested;
 

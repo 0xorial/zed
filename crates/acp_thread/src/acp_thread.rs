@@ -6394,6 +6394,16 @@ impl AcpThread {
         cx.emit(AcpThreadEvent::TokenUsageUpdated(output));
     }
 
+    /// Sets the session's cost without touching its token usage. Zed's own
+    /// agent uses this: its cost comes from the provider's responses, not from
+    /// a `usage_update`.
+    pub fn set_cost(&mut self, cost: Option<SessionCost>, cx: &mut Context<Self>) {
+        self.cost = cost;
+        cx.emit(AcpThreadEvent::TokenUsageUpdated(
+            OutputTokensUpdate::Unchanged,
+        ));
+    }
+
     pub fn update_usage(&mut self, update: acp_v2::UsageUpdate, cx: &mut Context<Self>) {
         MetadataUpdate::V2(update.meta).apply(&mut self.usage_meta);
         let usage = self.token_usage.get_or_insert_with(Default::default);
