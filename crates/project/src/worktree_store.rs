@@ -215,6 +215,10 @@ pub struct WorktreeStore {
     loading_worktrees:
         HashMap<Arc<SanitizedPath>, Shared<Task<Result<Entity<Worktree>, Arc<anyhow::Error>>>>>,
     initial_scan_complete: (watch::Sender<bool>, watch::Receiver<bool>),
+    /// Directory size calculations running for a remote requester, by the
+    /// requester's operation id. Sending on (or dropping) the sender stops
+    /// the calculation.
+    directory_size_cancellations: HashMap<u64, futures::channel::oneshot::Sender<()>>,
     state: WorktreeStoreState,
 }
 
@@ -242,6 +246,8 @@ impl WorktreeStore {
         client.add_entity_request_handler(Self::handle_restore_project_entry);
         client.add_entity_request_handler(Self::handle_expand_project_entry);
         client.add_entity_request_handler(Self::handle_expand_all_for_project_entry);
+        client.add_entity_request_handler(Self::handle_get_directory_size);
+        client.add_entity_message_handler(Self::handle_cancel_directory_size);
     }
 
     pub fn init_remote(client: &AnyProtoClient) {
@@ -257,6 +263,7 @@ impl WorktreeStore {
             next_entry_id: Default::default(),
             next_worktree_id,
             loading_worktrees: Default::default(),
+            directory_size_cancellations: Default::default(),
             downstream_client: None,
             worktrees: Vec::new(),
             scanning_enabled: true,
@@ -277,6 +284,7 @@ impl WorktreeStore {
             next_entry_id: Default::default(),
             next_worktree_id,
             loading_worktrees: Default::default(),
+            directory_size_cancellations: Default::default(),
             downstream_client: None,
             worktrees: Vec::new(),
             scanning_enabled: true,
@@ -1472,6 +1480,58 @@ impl WorktreeStore {
             .update(&mut cx, |this, cx| this.worktree_for_entry(entry_id, cx))
             .context("invalid request")?;
         Worktree::handle_expand_all_for_entry(worktree, envelope.payload, cx).await
+    }
+
+    pub async fn handle_get_directory_size(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::GetDirectorySize>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::GetDirectorySizeResponse> {
+        let request = envelope.payload;
+        let operation_id = request.operation_id;
+        let worktree_id = WorktreeId::from_proto(request.worktree_id);
+        let path: Arc<RelPath> = RelPath::from_unix_str(&request.path)
+            .with_context(|| format!("received invalid relative path {:?}", request.path))?
+            .into();
+
+        let (calculation, cancelled) = this.update(&mut cx, |this, cx| {
+            let worktree = this
+                .worktree_for_id(worktree_id, cx)
+                .with_context(|| format!("no worktree {worktree_id:?} for directory size"))?;
+            let calculation = worktree.read(cx).directory_size(path.clone(), cx);
+            let (cancel, cancelled) = futures::channel::oneshot::channel();
+            this.directory_size_cancellations
+                .insert(operation_id, cancel);
+            anyhow::Ok((calculation, cancelled))
+        })?;
+
+        // Dropping `calculation` stops the walk, so losing the race to the
+        // cancellation is what cancels it.
+        let outcome = futures::future::select(calculation, cancelled).await;
+        this.update(&mut cx, |this, _| {
+            this.directory_size_cancellations.remove(&operation_id);
+        });
+        match outcome {
+            futures::future::Either::Left((size, _)) => Ok(size
+                .with_context(|| format!("directory size of {path:?} in {worktree_id:?}"))?
+                .to_proto()),
+            futures::future::Either::Right(_) => Err(anyhow!(
+                "directory size of {path:?} in {worktree_id:?}: cancelled by the requester"
+            )),
+        }
+    }
+
+    pub async fn handle_cancel_directory_size(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::CancelDirectorySize>,
+        mut cx: AsyncApp,
+    ) -> Result<()> {
+        // No entry means the calculation already finished; nothing to stop.
+        this.update(&mut cx, |this, _| {
+            this.directory_size_cancellations
+                .remove(&envelope.payload.operation_id);
+        });
+        Ok(())
     }
 
     pub async fn handle_allocate_worktree_id(

@@ -157,6 +157,9 @@ pub struct ProjectPanel {
     workspace: WeakEntity<Workspace>,
     diagnostics: HashMap<(WorktreeId, Arc<RelPath>), DiagnosticSeverity>,
     diagnostic_counts: HashMap<(WorktreeId, Arc<RelPath>), DiagnosticCount>,
+    /// Folder sizes the user asked for. A folder without an entry has not
+    /// been calculated (or its figure was dropped because the folder changed).
+    directory_sizes: HashMap<ProjectEntryId, DirectorySizeRequest>,
     diagnostic_summary_update: Task<()>,
     // We keep track of the mouse down state on entries so we don't flash the UI
     // in case a user clicks to open a file.
@@ -294,9 +297,40 @@ impl DiagnosticCount {
     }
 }
 
+struct DirectorySizeRequest {
+    worktree_id: WorktreeId,
+    path: Arc<RelPath>,
+    state: DirectorySizeState,
+}
+
+enum DirectorySizeState {
+    /// Dropping the task stops the walk, on a remote host too.
+    Calculating {
+        _task: Task<()>,
+    },
+    Calculated(project::DirectorySize),
+    Failed(SharedString),
+}
+
+/// A size in decimal units, as Finder and `ls -lh --si` show it.
+fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1000.0;
+    let mut unit = 0;
+    while value >= 999.95 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
 #[derive(Debug, PartialEq, Eq, Clone)]
 struct EntryDetails {
     filename: String,
+    size: u64,
     chevron: Option<SharedString>,
     icon: Option<SharedString>,
     path: Arc<RelPath>,
@@ -796,9 +830,12 @@ impl ProjectPanel {
                         this.update_visible_entries(None, false, false, window, cx);
                         cx.notify();
                     }
-                    project::Event::WorktreeUpdatedEntries(_, _)
-                    | project::Event::WorktreeAdded(_)
-                    | project::Event::WorktreeOrderChanged => {
+                    project::Event::WorktreeUpdatedEntries(worktree_id, changes) => {
+                        this.forget_stale_directory_sizes(*worktree_id, changes);
+                        this.update_visible_entries(None, false, false, window, cx);
+                        cx.notify();
+                    }
+                    project::Event::WorktreeAdded(_) | project::Event::WorktreeOrderChanged => {
                         this.update_visible_entries(None, false, false, window, cx);
                         cx.notify();
                     }
@@ -907,6 +944,7 @@ impl ProjectPanel {
                 workspace: workspace.weak_handle(),
                 diagnostics: Default::default(),
                 diagnostic_counts: Default::default(),
+                directory_sizes: Default::default(),
                 diagnostic_summary_update: Task::ready(()),
                 scroll_handle,
                 mouse_down: false,
@@ -2052,6 +2090,161 @@ impl ProjectPanel {
                 SvgPreviewView::open_for_project_path(project_path, workspace, window, cx)
             })
             .ok();
+    }
+
+    /// Starts (or restarts) the size calculation of a folder. The walk runs
+    /// on the machine that holds the folder.
+    fn calculate_directory_size(
+        &mut self,
+        entry_id: ProjectEntryId,
+        worktree_id: WorktreeId,
+        path: Arc<RelPath>,
+        cx: &mut Context<Self>,
+    ) {
+        let size = self.project.read(cx).directory_size(
+            &ProjectPath {
+                worktree_id,
+                path: path.clone(),
+            },
+            cx,
+        );
+        let task = cx.spawn(async move |this, cx| {
+            let result = size.await;
+            // An error here means the panel was closed while the walk ran.
+            this.update(cx, |this, cx| {
+                let Some(request) = this.directory_sizes.get_mut(&entry_id) else {
+                    return;
+                };
+                request.state = match result {
+                    Ok(size) => DirectorySizeState::Calculated(size),
+                    Err(error) => {
+                        log::error!(
+                            "project panel: size of folder {:?} in {:?}: {error:#}",
+                            request.path,
+                            request.worktree_id
+                        );
+                        DirectorySizeState::Failed(format!("{error:#}").into())
+                    }
+                };
+                cx.notify();
+            })
+            .ok();
+        });
+        self.directory_sizes.insert(
+            entry_id,
+            DirectorySizeRequest {
+                worktree_id,
+                path,
+                state: DirectorySizeState::Calculating { _task: task },
+            },
+        );
+        cx.notify();
+    }
+
+    fn cancel_directory_size(&mut self, entry_id: ProjectEntryId, cx: &mut Context<Self>) {
+        self.directory_sizes.remove(&entry_id);
+        cx.notify();
+    }
+
+    /// Drops the finished figures of the folders something changed in, so a
+    /// row never shows a size from before the change. A running calculation
+    /// is left alone. Changes inside folders the worktree has not loaded
+    /// (git-ignored ones) are not reported and do not get here.
+    fn forget_stale_directory_sizes(
+        &mut self,
+        worktree_id: WorktreeId,
+        changes: &project::UpdatedEntriesSet,
+    ) {
+        if self.directory_sizes.is_empty() {
+            return;
+        }
+        self.directory_sizes.retain(|_, request| {
+            matches!(request.state, DirectorySizeState::Calculating { .. })
+                || request.worktree_id != worktree_id
+                || !changes
+                    .iter()
+                    .any(|(changed_path, _, _)| changed_path.starts_with(&request.path))
+        });
+    }
+
+    /// What a row shows at its end when `project_panel.file_sizes` is on: a
+    /// file's size, or for a folder the control of its size calculation.
+    fn render_size(
+        &self,
+        entry_id: ProjectEntryId,
+        details: &EntryDetails,
+        group_name: &'static str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        if details.kind.is_file() {
+            return Label::new(format_size(details.size))
+                .size(LabelSize::Small)
+                .color(Color::Muted)
+                .into_any_element();
+        }
+
+        let worktree_id = details.worktree_id;
+        let path = details.path.clone();
+        let calculate = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+            cx.stop_propagation();
+            this.calculate_directory_size(entry_id, worktree_id, path.clone(), cx);
+        });
+        let id = entry_id.to_usize();
+        match self
+            .directory_sizes
+            .get(&entry_id)
+            .map(|request| &request.state)
+        {
+            None => IconButton::new(("calculate-directory-size", id), IconName::ArrowCircle)
+                .icon_size(IconSize::XSmall)
+                .icon_color(Color::Muted)
+                .visible_on_hover(group_name)
+                .tooltip(Tooltip::text("Calculate Folder Size"))
+                .on_click(calculate)
+                .into_any_element(),
+            Some(DirectorySizeState::Calculating { .. }) => {
+                IconButton::new(("cancel-directory-size", id), IconName::Stop)
+                    .icon_size(IconSize::XSmall)
+                    .icon_color(Color::Accent)
+                    .tooltip(Tooltip::text("Calculating Folder Size… Click to Cancel"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.cancel_directory_size(entry_id, cx);
+                    }))
+                    .into_any_element()
+            }
+            Some(DirectorySizeState::Calculated(size)) => {
+                let unreadable = size.unreadable_entries;
+                let tooltip = if unreadable == 0 {
+                    "Click to Recalculate".to_string()
+                } else {
+                    format!(
+                        "{unreadable} files or folders could not be read and are not \
+                         counted (named in the log). Click to recalculate."
+                    )
+                };
+                Button::new(("directory-size", id), format_size(size.bytes))
+                    .label_size(LabelSize::Small)
+                    .color(if unreadable == 0 {
+                        Color::Muted
+                    } else {
+                        Color::Warning
+                    })
+                    .tooltip(Tooltip::text(tooltip))
+                    .on_click(calculate)
+                    .into_any_element()
+            }
+            Some(DirectorySizeState::Failed(message)) => {
+                IconButton::new(("failed-directory-size", id), IconName::Warning)
+                    .icon_size(IconSize::XSmall)
+                    .icon_color(Color::Error)
+                    .tooltip(Tooltip::text(format!(
+                        "Folder size not calculated: {message}. Click to retry."
+                    )))
+                    .on_click(calculate)
+                    .into_any_element()
+            }
+        }
     }
 
     fn open_html_preview(
@@ -6257,6 +6450,8 @@ impl ProjectPanel {
             .git_status_indicator
             .then(|| git_status_indicator(details.git_status))
             .flatten();
+        let size_element = (settings.file_sizes && !show_editor)
+            .then(|| self.render_size(entry_id, &details, GROUP_NAME, cx));
 
         let id: ElementId = if is_sticky {
             SharedString::from(format!("project_panel_sticky_item_{}", entry_id.to_usize())).into()
@@ -6665,7 +6860,8 @@ impl ProjectPanel {
                     .when(
                         canonical_path.is_some()
                             || diagnostic_count.is_some()
-                            || git_indicator.is_some(),
+                            || git_indicator.is_some()
+                            || size_element.is_some(),
                         |this| {
                             let symlink_element = canonical_path.map(|path| {
                                 div()
@@ -6723,6 +6919,7 @@ impl ProjectPanel {
                                         this.child(git_indicator)
                                     })
                                     .when_some(symlink_element, |this, el| this.child(el))
+                                    .when_some(size_element, |this, el| this.child(el))
                                     .into_any_element(),
                             )
                         },
@@ -7238,6 +7435,7 @@ impl ProjectPanel {
 
         EntryDetails {
             filename,
+            size: entry.size,
             chevron,
             icon,
             path: entry.path.clone(),

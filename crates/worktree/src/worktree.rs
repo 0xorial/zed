@@ -1,5 +1,8 @@
+mod directory_size;
 mod ignore;
 mod worktree_settings;
+
+pub use directory_size::{DirectorySize, directory_size_on_disk};
 
 use ::ignore::gitignore::{Gitignore, GitignoreBuilder};
 use anyhow::{Context as _, Result, anyhow};

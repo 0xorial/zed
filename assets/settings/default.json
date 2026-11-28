@@ -992,6 +992,9 @@
     "sort_order": "default",
     // Whether to show error and warning count badges next to file names in the project panel.
     "diagnostic_badges": false,
+    // Whether to show each file's size at the end of its row in the project panel, and
+    // on each folder a button that calculates the folder's size.
+    "file_sizes": false,
     // Whether to show the git status indicator next to file names in the project panel.
     "git_status_indicator": false,
     // Whether to enable drag-and-drop operations in the project panel.

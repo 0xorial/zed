@@ -156,6 +156,26 @@ message ExpandAllForProjectEntryResponse {
   uint64 worktree_scan_id = 1;
 }
 
+// Asks the machine that holds the worktree to sum the files below a directory.
+message GetDirectorySize {
+  uint64 project_id = 1;
+  uint64 worktree_id = 2;
+  string path = 3;
+  // Chosen by the requester; names the calculation in CancelDirectorySize.
+  uint64 operation_id = 4;
+}
+
+message GetDirectorySizeResponse {
+  uint64 bytes = 1;
+  uint64 unreadable_entries = 2;
+}
+
+// Stops a GetDirectorySize calculation whose requester no longer waits for it.
+message CancelDirectorySize {
+  uint64 project_id = 1;
+  uint64 operation_id = 2;
+}
+
 // TODO(yara|dino): split into per-operation response messages (e.g.
 // `CreateProjectEntryResponse`, `CopyProjectEntryResponse`,
 // `DeleteProjectEntryResponse`, `RenameProjectEntryResponse`) for consistency
