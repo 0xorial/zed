@@ -2,6 +2,7 @@ use agent_client_protocol::v1::schema as acp_v1;
 use chrono::{DateTime, Utc};
 use collections::HashMap;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 /// `_meta` key under which the Claude Agent adapter forwards the
 /// `rate_limit_event` emitted by Claude Code on `usage_update` notifications.
@@ -47,11 +48,14 @@ impl RateLimitWindow {
 pub struct RateLimits {
     pub five_hour: Option<RateLimitWindow>,
     pub seven_day: Option<RateLimitWindow>,
+    /// Every other window the agent reports, by the agent's name for it
+    /// (for Claude e.g. `seven_day_opus`, a weekly pool of one model).
+    pub pools: BTreeMap<String, RateLimitWindow>,
 }
 
 impl RateLimits {
     pub fn is_empty(&self) -> bool {
-        self.five_hour.is_none() && self.seven_day.is_none()
+        self.five_hour.is_none() && self.seven_day.is_none() && self.pools.is_empty()
     }
 
     pub fn window(&self, kind: RateLimitWindowKind) -> Option<&RateLimitWindow> {
@@ -64,13 +68,19 @@ impl RateLimits {
     /// Merges the rate limits carried by a `usage_update` `_meta`, if any.
     /// Returns whether a window was updated.
     pub fn apply_meta(&mut self, meta: Option<&acp_v1::Meta>) -> bool {
-        let Some(windows) = meta
+        let Some((windows, pools)) = meta
             .and_then(|meta| meta.get(CLAUDE_RATE_LIMIT_META_KEY))
             .and_then(parse_claude_rate_limit)
         else {
             return false;
         };
         let mut updated = false;
+        for (name, window) in pools {
+            if self.pools.get(&name) != Some(&window) {
+                self.pools.insert(name, window);
+                updated = true;
+            }
+        }
         for (kind, window) in windows {
             let slot = match kind {
                 RateLimitWindowKind::FiveHour => &mut self.five_hour,
@@ -106,21 +116,58 @@ struct ClaudeUnifiedWindow {
     resets_at: Option<i64>,
 }
 
-fn parse_claude_rate_limit(
-    value: &serde_json::Value,
-) -> Option<Vec<(RateLimitWindowKind, RateLimitWindow)>> {
+const FIVE_HOUR: &str = "five_hour";
+const SEVEN_DAY: &str = "seven_day";
+
+type ParsedWindows = (
+    Vec<(RateLimitWindowKind, RateLimitWindow)>,
+    Vec<(String, RateLimitWindow)>,
+);
+
+fn parse_claude_rate_limit(value: &serde_json::Value) -> Option<ParsedWindows> {
     let info = ClaudeRateLimitInfo::deserialize(value)
         .inspect_err(|error| log::warn!("Ignoring malformed Claude rate limit info: {error}"))
         .ok()?;
     let primary_kind = match info.rate_limit_type.as_deref() {
-        Some("five_hour") => Some(RateLimitWindowKind::FiveHour),
-        Some("seven_day") => Some(RateLimitWindowKind::SevenDay),
+        Some(FIVE_HOUR) => Some(RateLimitWindowKind::FiveHour),
+        Some(SEVEN_DAY) => Some(RateLimitWindowKind::SevenDay),
         _ => None,
     };
+    let window = |status, utilization: Option<f32>, resets_at: Option<i64>| RateLimitWindow {
+        status,
+        utilization: utilization
+            .filter(|utilization| utilization.is_finite())
+            .map(|utilization| utilization.clamp(0.0, 1.0)),
+        resets_at: resets_at.and_then(|seconds| DateTime::from_timestamp(seconds, 0)),
+    };
+
+    // Every listed window that is not one of the two plan windows is a pool.
+    // The status only describes the window named by `rateLimitType`; a type
+    // that names no listed window (e.g. `overage`) is not a window.
+    let primary_pool = info
+        .rate_limit_type
+        .as_deref()
+        .filter(|name| primary_kind.is_none() && !name.is_empty());
+    let pools = info
+        .unified_windows
+        .iter()
+        .filter(|(name, _)| name.as_str() != FIVE_HOUR && name.as_str() != SEVEN_DAY)
+        .map(|(name, pool)| {
+            let status = if primary_pool == Some(name.as_str()) {
+                info.status
+            } else {
+                RateLimitStatus::Allowed
+            };
+            (
+                name.clone(),
+                window(status, pool.utilization, pool.resets_at),
+            )
+        })
+        .collect::<Vec<_>>();
 
     let windows = [
-        (RateLimitWindowKind::FiveHour, "five_hour"),
-        (RateLimitWindowKind::SevenDay, "seven_day"),
+        (RateLimitWindowKind::FiveHour, FIVE_HOUR),
+        (RateLimitWindowKind::SevenDay, SEVEN_DAY),
     ]
     .into_iter()
     .filter_map(|(kind, name)| {
@@ -136,20 +183,11 @@ fn parse_claude_rate_limit(
             None if is_primary => (info.utilization, info.resets_at),
             None => return None,
         };
-        Some((
-            kind,
-            RateLimitWindow {
-                status,
-                utilization: utilization
-                    .filter(|utilization| utilization.is_finite())
-                    .map(|utilization| utilization.clamp(0.0, 1.0)),
-                resets_at: resets_at.and_then(|seconds| DateTime::from_timestamp(seconds, 0)),
-            },
-        ))
+        Some((kind, window(status, utilization, resets_at)))
     })
     .collect::<Vec<_>>();
 
-    (!windows.is_empty()).then_some(windows)
+    (!windows.is_empty() || !pools.is_empty()).then_some((windows, pools))
 }
 
 #[cfg(test)]
@@ -221,6 +259,41 @@ mod tests {
         assert_eq!(
             seven_day.resets_at,
             DateTime::from_timestamp(1_700_500_000, 0)
+        );
+    }
+
+    #[test]
+    fn test_reads_other_windows_as_pools() {
+        let mut limits = RateLimits::default();
+
+        assert!(limits.apply_meta(Some(&meta(json!({
+            "status": "allowed_warning",
+            "rateLimitType": "seven_day_opus",
+            "unifiedWindows": {
+                "five_hour": { "utilization": 0.10, "resetsAt": 1_700_000_000 },
+                "seven_day_opus": { "utilization": 0.84, "resetsAt": 1_700_500_000 },
+                "seven_day_sonnet": { "utilization": 0.20, "resetsAt": 1_700_500_000 },
+            },
+        })))));
+
+        // A pool is not mistaken for the plan's weekly window.
+        assert_eq!(limits.seven_day, None);
+        assert_eq!(limits.five_hour.as_ref().unwrap().utilization, Some(0.10));
+        assert_eq!(
+            limits.pools.keys().collect::<Vec<_>>(),
+            ["seven_day_opus", "seven_day_sonnet"]
+        );
+        // The status belongs to the pool `rateLimitType` names, and to no other.
+        let opus = &limits.pools["seven_day_opus"];
+        assert_eq!(opus.status, RateLimitStatus::AllowedWarning);
+        assert_eq!(opus.utilization, Some(0.84));
+        assert_eq!(
+            limits.pools["seven_day_sonnet"].status,
+            RateLimitStatus::Allowed
+        );
+        assert_eq!(
+            limits.five_hour.as_ref().unwrap().status,
+            RateLimitStatus::Allowed
         );
     }
 

@@ -805,6 +805,7 @@ pub struct ThreadView {
     sandbox_status: Option<VerifiedSandboxStatus>,
     sandbox_status_key: Option<SandboxStatusKey>,
     pending_sandbox_status_key: Option<SandboxStatusKey>,
+    composer_toolbar_widths: ComposerToolbarWidths,
     pub multi_root_callout_dismissed: bool,
     pub generating_indicator_in_list: bool,
     pub skill_loading_issues: Vec<SkillLoadingIssue>,
@@ -1336,6 +1337,7 @@ impl ThreadView {
             show_codex_windows_warning,
             sandbox_status: None,
             sandbox_status_key: None,
+            composer_toolbar_widths: ComposerToolbarWidths::default(),
             pending_sandbox_status_key: None,
             multi_root_callout_dismissed: false,
             generating_indicator_in_list: false,
@@ -5683,16 +5685,26 @@ impl ThreadView {
                     )
                     .child(
                         h_flex()
+                            .relative()
                             .w_full()
                             .min_w_0()
                             .flex_none()
                             .flex_wrap()
                             .justify_between()
+                            .child(measure_width(
+                                self.composer_toolbar_widths.toolbar.clone(),
+                                cx.entity_id(),
+                            ))
                             .child(
                                 h_flex()
+                                    .relative()
                                     .min_w_0()
                                     .flex_wrap()
                                     .gap_0p5()
+                                    .child(measure_width(
+                                        self.composer_toolbar_widths.left.clone(),
+                                        cx.entity_id(),
+                                    ))
                                     .child(self.render_add_context_button(cx))
                                     .child(self.render_follow_toggle(cx))
                                     .children(self.render_fast_mode_control(cx))
@@ -5700,9 +5712,14 @@ impl ThreadView {
                             )
                             .child(
                                 h_flex()
+                                    .relative()
                                     .min_w_0()
                                     .flex_wrap()
                                     .gap_1()
+                                    .child(measure_width(
+                                        self.composer_toolbar_widths.right.clone(),
+                                        cx.entity_id(),
+                                    ))
                                     .children(self.render_activity_status_label(cx))
                                     .children(discard_draft_button)
                                     .children(self.render_token_usage(cx))
@@ -5993,32 +6010,129 @@ impl ThreadView {
         }
         let rate_limits = self.thread.read(cx).rate_limits();
         let now = chrono::Utc::now();
-        [
-            (RateLimitWindowKind::FiveHour, "5 Hours"),
-            (RateLimitWindowKind::SevenDay, "7 Days"),
+        let plan_windows = [
+            (RateLimitWindowKind::FiveHour, "5 Hours", "5h"),
+            (RateLimitWindowKind::SevenDay, "7 Days", "7d"),
         ]
         .into_iter()
-        .filter_map(|(kind, title)| {
-            let window = rate_limits.window(kind)?;
-            let reset = window
-                .resets_at
-                .map(|resets_at| format!("resets in {}", format_duration_until(resets_at, now)));
-            Some(UsageStatusWindow {
-                title,
-                ratio: window.utilization.unwrap_or(0.0),
-                percentage: window.utilization.map(format_utilization),
-                detail: if window.status == RateLimitStatus::Rejected {
-                    Some(match reset {
-                        Some(reset) => format!("limit reached, {reset}"),
-                        None => "limit reached".to_string(),
-                    })
-                } else {
-                    reset
-                },
-                is_warning: window.is_warning(),
+        .filter_map(|(kind, title, short_label)| {
+            Some((
+                rate_limits.window(kind)?,
+                SharedString::from(title),
+                SharedString::from(short_label),
+                false,
+            ))
+        });
+        let pools = rate_limits.pools.iter().map(|(name, window)| {
+            let (title, short_label) = pool_labels(name);
+            (window, title, short_label, true)
+        });
+        plan_windows
+            .chain(pools)
+            .map(|(window, title, short_label, is_pool)| {
+                let reset = window.resets_at.map(|resets_at| {
+                    format!("resets in {}", format_duration_until(resets_at, now))
+                });
+                UsageStatusWindow {
+                    title,
+                    short_label,
+                    is_pool,
+                    is_rejected: window.status == RateLimitStatus::Rejected,
+                    ratio: window.utilization.unwrap_or(0.0),
+                    percentage: window.utilization.map(format_utilization),
+                    detail: if window.status == RateLimitStatus::Rejected {
+                        Some(match reset {
+                            Some(reset) => format!("limit reached, {reset}"),
+                            None => "limit reached".to_string(),
+                        })
+                    } else {
+                        reset
+                    },
+                    is_warning: window.is_warning(),
+                }
             })
-        })
-        .collect()
+            .collect()
+    }
+
+    /// The figures written out next to the context ring: the context numbers,
+    /// then the plan windows, then the pools, as far as the composer toolbar
+    /// has room for them on one line. Empty when not even the context numbers
+    /// fit, or before the toolbar has been measured.
+    fn expanded_usage_labels(
+        &self,
+        context: String,
+        context_ratio: f32,
+        usage_windows: &[UsageStatusWindow],
+    ) -> Vec<(SharedString, Color)> {
+        // Estimated width of a small-label character and of the gap before a
+        // label; the room left is measured, the labels' own width is not.
+        const CHARACTER_WIDTH: f32 = 7.;
+        const LABEL_GAP: f32 = 8.;
+        const RING_AND_MARGIN: f32 = 48.;
+
+        let widths = &self.composer_toolbar_widths;
+        let toolbar = f32::from(widths.toolbar.get());
+        if toolbar <= 0. {
+            return Vec::new();
+        }
+        // The right group's width includes the labels shown now; take them
+        // out so the answer does not depend on the current state.
+        let right_without_labels =
+            f32::from(widths.right.get()) - f32::from(widths.usage_labels.get());
+        let room = toolbar - f32::from(widths.left.get()) - right_without_labels - RING_AND_MARGIN;
+        let needed = |labels: &[(SharedString, Color)]| -> f32 {
+            labels
+                .iter()
+                .map(|(text, _)| text.chars().count() as f32 * CHARACTER_WIDTH + LABEL_GAP)
+                .sum()
+        };
+        let window_label = |window: &UsageStatusWindow| {
+            if window.is_rejected {
+                Some((
+                    SharedString::from(format!("{} limit", window.short_label)),
+                    Color::Error,
+                ))
+            } else {
+                // A window reported without a percentage has no figure to
+                // write here; the tooltip still lists it.
+                window.percentage.as_ref().map(|percentage| {
+                    (
+                        SharedString::from(format!("{} {percentage}", window.short_label)),
+                        if window.is_warning {
+                            Color::Warning
+                        } else {
+                            Color::Muted
+                        },
+                    )
+                })
+            }
+        };
+
+        let mut labels = vec![(
+            SharedString::from(context),
+            if context_ratio >= 0.85 {
+                Color::Warning
+            } else {
+                Color::Muted
+            },
+        )];
+        if needed(&labels) > room {
+            return Vec::new();
+        }
+        for is_pool in [false, true] {
+            let mut candidate = labels.clone();
+            candidate.extend(
+                usage_windows
+                    .iter()
+                    .filter(|window| window.is_pool == is_pool)
+                    .filter_map(window_label),
+            );
+            if needed(&candidate) > room {
+                break;
+            }
+            labels = candidate;
+        }
+        labels
     }
 
     fn render_token_usage(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -6058,6 +6172,15 @@ impl ThreadView {
         let stroke_width = px(2.);
 
         let usage_windows = self.usage_status_windows(cx);
+        let expanded_labels = if show_split {
+            Vec::new()
+        } else {
+            self.expanded_usage_labels(format!("{used} / {max}"), progress_ratio, &usage_windows)
+        };
+        if expanded_labels.is_empty() {
+            // No labels are drawn, so nothing will measure them this frame.
+            self.composer_toolbar_widths.usage_labels.set(px(0.));
+        }
 
         let percentage = format!("{}%", (progress_ratio * 100.0).round() as u32);
 
@@ -6197,6 +6320,40 @@ impl ThreadView {
                     .hoverable_tooltip(build_tooltip)
                     .into_any_element(),
             )
+        } else if !expanded_labels.is_empty() {
+            Some(
+                h_flex()
+                    .id("expanded_token_usage")
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .mt_px()
+                    .mr_1()
+                    .child(
+                        CircularProgress::new(
+                            usage.used_tokens as f32,
+                            usage.max_tokens as f32,
+                            ring_size,
+                            cx,
+                        )
+                        .stroke_width(stroke_width)
+                        .progress_color(progress_color(progress_ratio)),
+                    )
+                    .child(
+                        h_flex()
+                            .relative()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .child(measure_width(
+                                self.composer_toolbar_widths.usage_labels.clone(),
+                                cx.entity_id(),
+                            ))
+                            .children(expanded_labels.into_iter().map(|(text, color)| {
+                                Label::new(text).size(LabelSize::Small).color(color)
+                            })),
+                    )
+                    .hoverable_tooltip(build_tooltip)
+                    .into_any_element(),
+            )
         } else if usage_windows.is_empty() {
             Some(
                 h_flex()
@@ -6223,14 +6380,20 @@ impl ThreadView {
             let outer_radius = nested_ring_size / 2. - nested_stroke_width;
 
             let rings = std::iter::once((progress_ratio, progress_color(progress_ratio)))
-                .chain(usage_windows.iter().map(|window| {
-                    let color = if window.is_warning {
-                        cx.theme().status().warning
-                    } else {
-                        cx.theme().colors().text_muted
-                    };
-                    (window.ratio, color)
-                }))
+                // The rings are the two plan windows; pools are in the tooltip.
+                .chain(
+                    usage_windows
+                        .iter()
+                        .filter(|window| !window.is_pool)
+                        .map(|window| {
+                            let color = if window.is_warning {
+                                cx.theme().status().warning
+                            } else {
+                                cx.theme().colors().text_muted
+                            };
+                            (window.ratio, color)
+                        }),
+                )
                 .enumerate()
                 .map(|(index, (ratio, color))| {
                     div().absolute().inset_0().child(
@@ -7125,7 +7288,12 @@ impl ThreadView {
 
 #[derive(Clone)]
 struct UsageStatusWindow {
-    title: &'static str,
+    title: SharedString,
+    /// The window's name in the figures next to the ring, e.g. "5h".
+    short_label: SharedString,
+    /// A window other than the plan's 5-hour and weekly ones.
+    is_pool: bool,
+    is_rejected: bool,
     ratio: f32,
     percentage: Option<String>,
     detail: Option<String>,
@@ -14854,6 +15022,70 @@ fn strip_leading_command(text: &str, command_name: &str) -> String {
         .and_then(|rest| rest.strip_prefix(command_name))
         .map(|rest| rest.trim_start().to_string())
         .unwrap_or_else(|| trimmed.to_string())
+}
+
+/// Widths of the composer toolbar's parts as last painted, for deciding how
+/// much the usage indicator may write out. GPUI lays out without telling a
+/// child how much room is left, so the parts report their width while painting
+/// and a change re-renders the view.
+#[derive(Default)]
+struct ComposerToolbarWidths {
+    toolbar: Rc<std::cell::Cell<Pixels>>,
+    left: Rc<std::cell::Cell<Pixels>>,
+    right: Rc<std::cell::Cell<Pixels>>,
+    /// The labels next to the context ring; zero while they are not shown.
+    usage_labels: Rc<std::cell::Cell<Pixels>>,
+}
+
+/// An invisible element that fills its (relatively positioned) parent and
+/// records the parent's width, notifying `view` when it changed.
+fn measure_width(width: Rc<std::cell::Cell<Pixels>>, view: gpui::EntityId) -> impl IntoElement {
+    gpui::canvas(
+        move |bounds, _window, cx| {
+            let measured = px(f32::from(bounds.size.width).round());
+            if width.get() != measured {
+                width.set(measured);
+                cx.notify(view);
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// The tooltip title and the short label of a window that is not one of the
+/// plan's two, from the agent's name for it: Claude's `seven_day_opus` is the
+/// weekly pool of the Opus models.
+fn pool_labels(name: &str) -> (SharedString, SharedString) {
+    let words = |text: &str| {
+        text.split('_')
+            .filter(|word| !word.is_empty())
+            .map(|word| {
+                let mut characters = word.chars();
+                characters
+                    .next()
+                    .map(|first| first.to_uppercase().chain(characters).collect::<String>())
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    match name.strip_prefix("seven_day_") {
+        Some(model) if !model.is_empty() => {
+            let model = words(model);
+            (
+                format!("{model} \u{2022} 7 Days").into(),
+                format!("{model} 7d").into(),
+            )
+        }
+        _ => {
+            let name = words(name);
+            (name.clone().into(), name.into())
+        }
+    }
 }
 
 fn format_utilization(utilization: f32) -> String {
