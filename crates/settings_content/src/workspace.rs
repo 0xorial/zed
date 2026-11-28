@@ -916,6 +916,11 @@ pub struct ProjectPanelSettingsContent {
     ///
     /// Default: false
     pub diagnostic_badges: Option<bool>,
+    /// Whether to show each file's size at the end of its row in the project panel, and
+    /// on each folder a button that calculates the folder's size.
+    ///
+    /// Default: false
+    pub file_sizes: Option<bool>,
     /// Whether to show a git status indicator next to file names in the project panel.
     ///
     /// Default: false

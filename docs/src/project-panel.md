@@ -150,6 +150,11 @@ and warnings, `"errors"` for errors only, or `"off"` to hide them. Diagnostics
 propagate upward—if a file deep in a directory has an error, its ancestor
 folders show an indicator too.
 
+Enable `project_panel.file_sizes` (disabled by default) to show each file's size at the end of its
+row. A folder's size is not known until it is asked for: hover the folder and click the button at
+the end of its row to add up the files below it. The button cancels the calculation while it runs,
+and the result recalculates on a click. In a remote project the folder is walked on the remote host.
+
 Enable `project_panel.diagnostic_badges` (disabled by default) to display numeric error and warning
 counts next to each entry. Use {#action project_panel::SelectNextDiagnostic} and
 {#action project_panel::SelectPrevDiagnostic} to navigate between files that

@@ -146,9 +146,9 @@ use util::{
 };
 use worktree::{CreatedEntry, Snapshot, Traversal};
 pub use worktree::{
-    Entry, EntryKind, FS_WATCH_LATENCY, File, LocalWorktree, PathChange, ProjectEntryId,
-    UpdatedEntriesSet, UpdatedGitRepositoriesSet, Worktree, WorktreeId, WorktreeSettings,
-    discover_root_repo_common_dir,
+    DirectorySize, Entry, EntryKind, FS_WATCH_LATENCY, File, LocalWorktree, PathChange,
+    ProjectEntryId, UpdatedEntriesSet, UpdatedGitRepositoriesSet, Worktree, WorktreeId,
+    WorktreeSettings, discover_root_repo_common_dir,
 };
 use worktree_store::{WorktreeStore, WorktreeStoreEvent};
 
@@ -2869,6 +2869,21 @@ impl Project {
     ) -> Option<Task<Result<()>>> {
         let worktree = self.worktree_for_id(worktree_id, cx)?;
         worktree.update(cx, |worktree, cx| worktree.expand_entry(entry_id, cx))
+    }
+
+    /// Sums the files below a directory by walking it on the machine that
+    /// holds the worktree. Dropping the task stops the walk.
+    pub fn directory_size(
+        &self,
+        path: &ProjectPath,
+        cx: &App,
+    ) -> Task<Result<worktree::DirectorySize>> {
+        let Some(worktree) = self.worktree_for_id(path.worktree_id, cx) else {
+            return Task::ready(Err(anyhow!(
+                "directory size of {path:?}: its worktree is no longer in the project"
+            )));
+        };
+        worktree.read(cx).directory_size(path.path.clone(), cx)
     }
 
     pub fn expand_all_for_entry(

@@ -893,6 +893,7 @@ impl VsCodeSettings {
             sticky_scroll: None,
             auto_open: None,
             diagnostic_badges: None,
+            file_sizes: None,
             git_status_indicator: None,
         };
 

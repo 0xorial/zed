@@ -6669,6 +6669,7 @@ See [Changing Vim Mode Settings](../vim.md#changing-vim-mode-settings) for a mor
     "hide_gitignore": false,
     "title_tooltip_delay": "default",
     "diagnostic_badges": false,
+    "file_sizes": false,
     "git_status_indicator": false,
     "hide_root": false,
     "hide_hidden": false,
@@ -6691,6 +6692,7 @@ These settings belong inside the `project_panel` object.
 | `hide_gitignore`       | `false`     | Hide Git-ignored entries.                                                                                            |
 | `title_tooltip_delay`  | `"default"` | Title tooltip delay: `"default"` for 1500 ms, `"disabled"`, or `{"custom": 500}` for a custom delay in milliseconds. |
 | `diagnostic_badges`    | `false`     | Show error and warning count badges next to file names.                                                              |
+| `file_sizes`           | `false`     | Show file sizes, and a button on folders that calculates their size.                                                 |
 | `git_status_indicator` | `false`     | Show Git status indicators next to file names.                                                                       |
 
 ### Dock
