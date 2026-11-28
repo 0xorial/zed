@@ -1,5 +1,6 @@
 use editor::{Editor, MultiBuffer};
 use gpui::{AnyElement, Entity, Modifiers};
+use html_preview::html_preview_view::HtmlPreviewView;
 use markdown_preview::markdown_preview_view::MarkdownPreviewView;
 use svg_preview::svg_preview_view::SvgPreviewView;
 use tabular_data_preview::TabularDataPreviewPane;
@@ -10,6 +11,7 @@ use super::QuickActionBar;
 enum PreviewTarget {
     Markdown(Entity<Editor>),
     Svg(Entity<MultiBuffer>),
+    Html(Entity<MultiBuffer>),
     TabularData(Entity<Editor>),
 }
 
@@ -29,6 +31,10 @@ impl QuickActionBar {
             && SvgPreviewView::is_svg_file(&buffer, cx)
         {
             PreviewTarget::Svg(buffer)
+        } else if let Some(buffer) = active_item.act_as::<MultiBuffer>(cx)
+            && HtmlPreviewView::is_html_file(&buffer, cx)
+        {
+            PreviewTarget::Html(buffer)
         } else if let Some(editor) = editor
             && TabularDataPreviewPane::is_tabular_data_file(&editor, cx)
         {
@@ -47,6 +53,11 @@ impl QuickActionBar {
                 "toggle-svg-preview",
                 "Preview SVG",
                 &svg_preview::OpenPreview as &dyn gpui::Action,
+            ),
+            PreviewTarget::Html(_) => (
+                "toggle-html-preview",
+                "Preview HTML",
+                &html_preview::OpenPreview as &dyn gpui::Action,
             ),
             PreviewTarget::TabularData(_) => (
                 "toggle-tabular-preview",
@@ -110,6 +121,16 @@ impl QuickActionBar {
                                     SvgPreviewView::open_preview_in_pane(
                                         workspace, buffer, pane, window, cx,
                                     );
+                                }
+                            }
+                            PreviewTarget::Html(buffer) => {
+                                let buffer = buffer.clone();
+                                if open_to_the_side {
+                                    HtmlPreviewView::open_preview_to_the_side_of_pane(
+                                        workspace, buffer, pane, window, cx,
+                                    );
+                                } else {
+                                    HtmlPreviewView::open_preview_in_pane(buffer, pane, window, cx);
                                 }
                             }
                             PreviewTarget::TabularData(editor) => {
