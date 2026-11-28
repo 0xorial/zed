@@ -11807,6 +11807,7 @@ mod tests {
             detailed_summary: None,
             initial_project_snapshot: None,
             cumulative_token_usage: Default::default(),
+            cumulative_cost: None,
             request_token_usage: HashMap::default(),
             model: None,
             profile: None,

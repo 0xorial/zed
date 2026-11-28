@@ -65,6 +65,9 @@ pub struct DbThread {
     pub initial_project_snapshot: Option<Arc<crate::ProjectSnapshot>>,
     #[serde(default)]
     pub cumulative_token_usage: language_model::TokenUsage,
+    /// Sum of the costs the provider reported for this thread's requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cumulative_cost: Option<language_model::RequestCost>,
     #[serde(default)]
     pub request_token_usage: HashMap<acp_thread::ClientUserMessageId, language_model::TokenUsage>,
     #[serde(default)]
@@ -162,6 +165,7 @@ impl SharedThread {
             detailed_summary: None,
             initial_project_snapshot: None,
             cumulative_token_usage: Default::default(),
+            cumulative_cost: None,
             request_token_usage: Default::default(),
             model: self.model,
             profile: None,
@@ -348,6 +352,7 @@ impl DbThread {
             },
             initial_project_snapshot: thread.initial_project_snapshot,
             cumulative_token_usage: thread.cumulative_token_usage,
+            cumulative_cost: None,
             request_token_usage,
             model: thread.model,
             profile: thread.profile,
@@ -972,6 +977,7 @@ mod tests {
             detailed_summary: None,
             initial_project_snapshot: None,
             cumulative_token_usage: Default::default(),
+            cumulative_cost: None,
             request_token_usage: HashMap::default(),
             model: None,
             profile: None,

@@ -906,6 +906,7 @@ impl NativeAgent {
         let draft_prompt = thread.draft_prompt().map(Vec::from);
         let scroll_position = thread.ui_scroll_position();
         let token_usage = thread.latest_token_usage();
+        let cost = thread.session_cost();
         let project = thread.project.clone();
         let action_log = thread.action_log.clone();
         let prompt_capabilities_rx = thread.prompt_capabilities_rx.clone();
@@ -933,6 +934,7 @@ impl NativeAgent {
             acp_thread.set_draft_prompt(draft_prompt, cx);
             acp_thread.set_ui_scroll_position(scroll_position);
             acp_thread.update_token_usage(token_usage, cx);
+            acp_thread.set_cost(cost, cx);
             acp_thread
         });
 
@@ -965,6 +967,7 @@ impl NativeAgent {
         let subscriptions = vec![
             cx.subscribe(&thread_handle, Self::handle_thread_title_updated),
             cx.subscribe(&thread_handle, Self::handle_thread_token_usage_updated),
+            cx.subscribe(&thread_handle, Self::handle_thread_cost_updated),
             cx.subscribe(
                 &thread_handle,
                 |this, thread, _: &crate::thread::CancellationRequested, cx| {
@@ -1545,11 +1548,31 @@ impl NativeAgent {
         let Some(session) = self.sessions.get(thread.read(cx).id()) else {
             return;
         };
+        // Clearing the token usage clears the cost with it; this thread's cost
+        // is a running total, so it is put back.
+        let cost = thread.read(cx).session_cost();
         session
             .acp_thread
             .update(cx, |acp_thread, cx| {
                 acp_thread.update_token_usage(usage.0.clone(), cx);
+                acp_thread.set_cost(cost, cx);
             })
+            .ok();
+    }
+
+    fn handle_thread_cost_updated(
+        &mut self,
+        thread: Entity<Thread>,
+        _: &CostUpdated,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.sessions.get(thread.read(cx).id()) else {
+            return;
+        };
+        let cost = thread.read(cx).session_cost();
+        session
+            .acp_thread
+            .update(cx, |acp_thread, cx| acp_thread.set_cost(cost, cx))
             .ok();
     }
 
@@ -2265,8 +2288,10 @@ impl NativeAgent {
 
             let response_stream =
                 thread.update(cx, |thread, cx| thread.compact(client_user_message_id, cx))?;
+            let cost = thread.read_with(cx, |thread, _| thread.session_cost());
             acp_thread.update(cx, |acp_thread, cx| {
                 acp_thread.update_token_usage(None, cx);
+                acp_thread.set_cost(cost, cx);
             })?;
 
             let connection = Some(this.clone());
@@ -3632,12 +3657,15 @@ impl acp_thread::AgentSessionTruncate for NativeAgentSessionTruncate {
             // An MCP prompt, skill, or compaction may still be preparing before
             // the model turn starts, so cancel it before truncating.
             cancellation.await?;
-            let usage = thread.update(cx, |thread, cx| {
+            let (usage, cost) = thread.update(cx, |thread, cx| {
                 thread.truncate(client_user_message_id, cx)?;
-                anyhow::Ok(thread.latest_token_usage())
+                anyhow::Ok((thread.latest_token_usage(), thread.session_cost()))
             })?;
             acp_thread
-                .update(cx, |thread, cx| thread.update_token_usage(usage, cx))
+                .update(cx, |thread, cx| {
+                    thread.update_token_usage(usage, cx);
+                    thread.set_cost(cost, cx);
+                })
                 .log_err();
             Ok(())
         })

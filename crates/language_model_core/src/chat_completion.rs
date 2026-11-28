@@ -10,7 +10,7 @@
 use crate::util::{fix_streamed_json, parse_tool_arguments};
 use crate::{
     LanguageModelCompletionError, LanguageModelCompletionEvent, LanguageModelToolUse,
-    LanguageModelToolUseInput, StopReason, TokenUsage,
+    LanguageModelToolUseInput, RequestCost, StopReason, TokenUsage,
 };
 use collections::HashMap;
 use futures::{Stream, StreamExt};
@@ -213,6 +213,10 @@ pub struct Usage {
     /// Prompt-cache usage when reported by the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+    /// What the provider charged for the request, in USD. OpenRouter sends it
+    /// (its credits are USD); most compatible providers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
 }
 
 /// Reports prompt-cache token usage from compatible providers.
@@ -504,6 +508,12 @@ impl ChatCompletionEventMapper {
         if let Some(token_usage) = event.usage.as_ref().and_then(|usage| usage.token_usage()) {
             events.push(Ok(LanguageModelCompletionEvent::UsageUpdate(token_usage)));
         }
+        if let Some(amount) = event.usage.as_ref().and_then(|usage| usage.cost) {
+            events.push(Ok(LanguageModelCompletionEvent::CostUpdate(RequestCost {
+                amount,
+                currency: "USD".to_string(),
+            })));
+        }
 
         let Some(choice) = event.choices.first() else {
             return events;
@@ -754,6 +764,38 @@ mod tests {
     }
 
     #[test]
+    fn maps_provider_reported_cost_to_a_cost_update() {
+        let cost_updates = |chunk: &str| {
+            ChatCompletionEventMapper::new()
+                .map_event(expect_event(chunk))
+                .into_iter()
+                .filter_map(|event| match event {
+                    Ok(LanguageModelCompletionEvent::CostUpdate(cost)) => Some(cost),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // OpenRouter's final chunk: empty choices, usage with the amount charged.
+        assert_eq!(
+            cost_updates(
+                r#"{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8,"cost":0.00042}}"#
+            ),
+            vec![RequestCost {
+                amount: 0.00042,
+                currency: "USD".to_string(),
+            }]
+        );
+        // A provider that reports no cost must not produce a zero cost.
+        assert_eq!(
+            cost_updates(
+                r#"{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}"#
+            ),
+            vec![]
+        );
+    }
+
+    #[test]
     fn parses_chunk_without_choices() {
         let event = expect_event(r#"{"usage":{"total_tokens":8}}"#);
         assert!(event.choices.is_empty());
@@ -895,6 +937,7 @@ mod tests {
                 cached_tokens: Some(5),
                 cache_write_tokens: Some(3),
             }),
+            cost: None,
         };
         let token_usage = usage.token_usage().unwrap();
         assert_eq!(token_usage.input_tokens, 4);
@@ -1040,6 +1083,7 @@ mod tests {
                 completion_tokens: Some(7),
                 total_tokens: Some(18),
                 prompt_tokens_details: None,
+                cost: None,
             }),
         });
 
@@ -1083,6 +1127,7 @@ mod tests {
                 completion_tokens: Some(5),
                 total_tokens: Some(18),
                 prompt_tokens_details: None,
+                cost: None,
             }),
         });
 
