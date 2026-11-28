@@ -28,6 +28,7 @@ use gpui::{
     UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred, div, hsla,
     linear_color_stop, linear_gradient, point, px, size, transparent_white, uniform_list,
 };
+use html_preview::html_preview_view::HtmlPreviewView;
 use itertools::Itertools;
 use language::DiagnosticSeverity;
 use markdown_preview::markdown_preview_view::MarkdownPreviewView;
@@ -458,6 +459,8 @@ actions!(
         OpenContextMenu,
         /// Opens an SVG preview for the selected file.
         OpenSvgPreview,
+        /// Opens an HTML preview for the selected file.
+        OpenHtmlPreview,
     ]
 );
 
@@ -1160,6 +1163,7 @@ impl ProjectPanel {
             let is_markdown =
                 !is_dir && MarkdownPreviewView::is_markdown_path(file_name, project.languages());
             let is_svg = !is_dir && SvgPreviewView::is_svg_path(file_name);
+            let is_html = !is_dir && HtmlPreviewView::is_html_path(file_name);
 
             let settings = ProjectPanelSettings::get_global(cx);
             let visible_worktrees_count = project.visible_worktrees(cx).count();
@@ -1194,6 +1198,9 @@ impl ProjectPanel {
                         .when(is_svg, |menu| {
                             menu.action("Open SVG Preview", Box::new(OpenSvgPreview))
                         })
+                        .when(is_html, |menu| {
+                            menu.action("Open HTML Preview", Box::new(OpenHtmlPreview))
+                        })
                         .when(is_dir, |menu| {
                             menu.action("Search Inside", Box::new(NewSearchInDirectory))
                         })
@@ -1216,6 +1223,9 @@ impl ProjectPanel {
                             })
                             .when(is_svg, |menu| {
                                 menu.action("Open SVG Preview", Box::new(OpenSvgPreview))
+                            })
+                            .when(is_html, |menu| {
+                                menu.action("Open HTML Preview", Box::new(OpenHtmlPreview))
                             })
                             .when(is_dir, |menu| {
                                 menu.separator()
@@ -2040,6 +2050,25 @@ impl ProjectPanel {
         self.workspace
             .update(cx, |workspace, cx| {
                 SvgPreviewView::open_for_project_path(project_path, workspace, window, cx)
+            })
+            .ok();
+    }
+
+    fn open_html_preview(
+        &mut self,
+        _: &OpenHtmlPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((project_path, file_name)) = self.selected_file(cx) else {
+            return;
+        };
+        if !HtmlPreviewView::is_html_path(Path::new(file_name)) {
+            return;
+        }
+        self.workspace
+            .update(cx, |workspace, cx| {
+                HtmlPreviewView::open_for_project_path(project_path, workspace, window, cx)
             })
             .ok();
     }
@@ -7683,6 +7712,7 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::open_split_horizontal))
                 .on_action(cx.listener(Self::open_markdown_preview))
                 .on_action(cx.listener(Self::open_svg_preview))
+                .on_action(cx.listener(Self::open_html_preview))
                 .on_action(cx.listener(Self::confirm))
                 .on_action(cx.listener(Self::cancel))
                 .on_action(cx.listener(Self::copy_path))

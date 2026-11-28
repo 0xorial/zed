@@ -68,7 +68,8 @@ use workspace::{
     searchable::SearchOptions,
 };
 use zed_actions::preview::{
-    markdown::OpenPreview as OpenMarkdownPreview, svg::OpenPreview as OpenSvgPreview,
+    html::OpenPreview as OpenHtmlPreview, markdown::OpenPreview as OpenMarkdownPreview,
+    svg::OpenPreview as OpenSvgPreview,
 };
 
 pub const MAX_TAB_TITLE_LEN: usize = 24;
@@ -1227,6 +1228,28 @@ impl Item for Editor {
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
             });
+
+        let is_html = self
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .and_then(|buffer| buffer.read(cx).file())
+            .is_some_and(|file| {
+                std::path::Path::new(file.file_name(cx))
+                    .extension()
+                    .is_some_and(|ext| {
+                        ["html", "htm", "xhtml"]
+                            .iter()
+                            .any(|html| ext.eq_ignore_ascii_case(html))
+                    })
+            });
+
+        if is_html {
+            actions.push((
+                "Open HTML Preview".into(),
+                Box::new(OpenHtmlPreview) as Box<dyn gpui::Action>,
+            ));
+        }
 
         if is_markdown {
             actions.push((
